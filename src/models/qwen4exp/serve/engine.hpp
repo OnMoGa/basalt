@@ -760,6 +760,7 @@ private:
     bool vram_reserve(int64_t mib, int64_t& slots, std::string& e);
     basalt::program::serve::LookupCounts lookup_counts_now() { return lookup_counts(); }
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
+    std::vector<basalt::model::ModelSession::CardMem> mem_by_card() const;
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open

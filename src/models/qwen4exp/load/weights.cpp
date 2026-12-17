@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
@@ -96,6 +97,9 @@ int weights(Context& context) {
     } else {
         basalt::log::warn("basalt generate", "the model's size not computed: %s", err.c_str());
     }
+    // the ledger's device: every allocation of this phase lands on the current one (the main card)
+    int led_dev = 0;
+    (void) cudaGetDevice(&led_dev);
     void* arena = nullptr;
     if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
         // the arena is the first large allocation and its size does not depend on the context, so what is
@@ -111,6 +115,7 @@ int weights(Context& context) {
                      (unsigned long long) (total_b >> 20));
         return 1;
     }
+    MemLedger::add(led_dev, MemCat::Weights, pool_bytes);
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();
@@ -173,12 +178,15 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
             return 1;
         }
+        MemLedger::add(led_dev, MemCat::Weights, bytes);
         // the int8-row matrices' shared activation scratch (WeightRef::native_q8_1), as wide as the widest input
         void* i8_q8_1 = nullptr;
-        if (cudaMalloc(&i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
+        const uint64_t q8_bytes = basalt::kernels::native_q8_1_bytes(8192);
+        if (cudaMalloc(&i8_q8_1, q8_bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "dense_i8: no room for the activation scratch");
             return 1;
         }
+        MemLedger::add(led_dev, MemCat::Workspace, q8_bytes);
         int dev = 0;
         cudaGetDevice(&dev);
         if (!dense_i8.place(*context.model_file, wt, (uint8_t*) block, 0, i8_hi, true, dev, i8_q8_1, *context.reads, err)) {
@@ -210,6 +218,7 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "cannot allocate the image position table");
             return 1;
         }
+        MemLedger::add(led_dev, MemCat::Workspace, mrope_host.size() * sizeof(int32_t));
         basalt::kernels::mrope_table_set(d_mrope);
     }
     // before session_init: every graph captured from here on has the vector's kernels where it applies

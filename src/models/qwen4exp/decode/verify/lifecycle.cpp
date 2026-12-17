@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -187,7 +188,10 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
-    if (arena_) cudaFree(arena_);
+    if (arena_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Workspace, arena_held_);
+        cudaFree(arena_);
+    }
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
@@ -212,7 +216,11 @@ void Verifier::give_back() {
     commit_bm_.clear();
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
-    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (arena_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Workspace, arena_held_);
+        cudaFree(arena_);
+        arena_ = nullptr;
+    }
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -438,6 +446,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, arena_b);
+    basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Workspace, arena_b);
     {   // two stamps a layer around the staged copies of a batch window (read between windows to measure the link under load)
         const size_t nst = (size_t) g.n_layers * 2;
         if (cudaMalloc((void**) &link_st_, nst * 8) != cudaSuccess) { link_st_ = nullptr; (void) cudaGetLastError(); }

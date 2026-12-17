@@ -441,6 +441,11 @@ public:
     /// The KV pages each card holds that no session maps: a --kv-pool floor's free pages (core::KvReservoir::free_bytes).
     /// The model's whole count, the same from any of its sessions; empty without a floor.
     virtual std::vector<CardKv> kv_unmapped_by_card() const { return {}; }
+    /// The device bytes each card's non-expert model memory takes, as the INFO cards= line reports it: the weights
+    /// the card holds, the prompt/decode workspace and the CUDA runtime's own (CUDA ordinal; -1: the model does not
+    /// track that category).  Empty when the model tracks none, and then the line says "-" for the three.
+    struct CardMem { int device = 0; int64_t weights_bytes = -1; int64_t workspace_bytes = -1; int64_t runtime_bytes = -1; };
+    virtual std::vector<CardMem> mem_by_card() const { return {}; }
     /// The server's expert map (core/expert_map.hpp): the 576 cells over `total` pairs (core/expert_map.hpp), each one's home (core::ExpertHome) and its
     /// decode lookups since the last call; the first call starts the counting. False without routed experts.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {

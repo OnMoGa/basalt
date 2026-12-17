@@ -2,6 +2,7 @@
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
@@ -110,6 +111,9 @@ void PromptRead::free_own(PfPart& p) {
     if (p.own == nullptr) return;
     const basalt::core::OnDevice on(p.dev);
     (void) cudaDeviceSynchronize();
+    int led = 0;
+    (void) cudaGetDevice(&led);
+    MemLedger::sub(led, MemCat::Workspace, p.own_bytes);
     (void) cudaFree(p.own);
     rt_.repro_prompt_note(p.cache, 0);
     p.own = nullptr;
@@ -413,6 +417,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 if (kept) {
                     p.own = ptr;
                     p.own_bytes = need;
+                    int led = 0;
+                    (void) cudaGetDevice(&led);
+                    MemLedger::add(led, MemCat::Workspace, need);
                     rt_.repro_prompt_note(p.cache, (uint64_t) need);
                     basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
                                          "GiB of memory of its own and lends no cache slot",
@@ -632,12 +639,12 @@ void Engine::release_kept_own() {
     // a read claims its slot before it can lend a kept region, so the reclaim is ordered against the claim: swap the
     // regions out under the claim's lock - a read that claims after this finds them gone and lends fresh ones - then
     // give them back off the lock, where the device sync and the free run.
-    struct Freed { void* ptr; int dev; const basalt::core::ExpertCache* cache; };
+    struct Freed { void* ptr; int dev; uint64_t bytes; const basalt::core::ExpertCache* cache; };
     std::vector<Freed> freed;
     if (!reading_claims.reclaim_if_no_read([&] {
             for (PfPart& p : pf_parts) {
                 if (p.own == nullptr) continue;
-                freed.push_back({p.own, p.dev, p.cache});
+                freed.push_back({p.own, p.dev, p.own_bytes, p.cache});
                 p.own = nullptr;
                 p.own_bytes = 0;
                 p.own_now = false;
@@ -647,6 +654,9 @@ void Engine::release_kept_own() {
     for (const Freed& f : freed) {
         const basalt::core::OnDevice on(f.dev);
         (void) cudaDeviceSynchronize();
+        int led = 0;
+        (void) cudaGetDevice(&led);
+        MemLedger::sub(led, MemCat::Workspace, f.bytes);
         (void) cudaFree(f.ptr);
         repro_prompt_note(f.cache, 0);
     }

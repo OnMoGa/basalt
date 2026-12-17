@@ -3,6 +3,7 @@
 
 #include "../cli/tokens.hpp"
 #include "batch_plan.hpp"
+#include "card_facts.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -209,19 +210,16 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
-    /// Per card (CUDA ordinal): the experts it holds and the VRAM their slots take, the KV cache's VRAM (-1: not known), and
-    /// the host-to-device bandwidth as the start measured it (0: not measured). Sent as
-    /// `INFO cards=<bus id>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->;...` whenever it changes.
-    struct CardFacts {
-        int device = 0;
-        int64_t expert_slots = 0;
-        double h2d_gbps = 0;
-        uint64_t expert_bytes = 0;
-        int64_t kv_bytes = -1;
-    };
+    /// Per card (CUDA ordinal): the experts it holds and the VRAM their slots take, the KV cache's VRAM, the card's
+    /// non-expert weights, workspace and CUDA runtime bytes (-1 in any of them: not tracked), and the host-to-device
+    /// bandwidth as the start measured it (0: not measured). Sent as
+    /// `INFO cards=<bus id>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->/<weights MiB or ->/<workspace MiB or ->/
+    /// <runtime MiB or ->;...` whenever it changes (card_facts.hpp).
+    using CardFacts = basalt::program::serve::CardFacts;
     virtual std::vector<CardFacts> card_facts() { return {}; }
     virtual void stats_peer_slots() {}
     std::string cards_sent_{};
+    std::string card_luids_sent_{};   // the last INFO card_luids= line sent: each card's WDDM LUID (Windows only)
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
         stats.window(slot, offered, accepted, tokens);

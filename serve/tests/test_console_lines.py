@@ -3,8 +3,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from serve.engine.console import (ConsoleLines, engine_facts, hardware_view, parse_cards, parse_l3, parse_xgap,
-                                  parse_xmap, parse_xslot)
+from serve.engine.console import (ConsoleLines, engine_facts, hardware_view, parse_card_luids, parse_cards, parse_l3,
+                                  parse_xgap, parse_xmap, parse_xslot)
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
@@ -207,8 +207,14 @@ class Hardware(unittest.TestCase):
 
     def test_cards_and_groups(self):
         self.assertEqual(parse_cards("0000:01:00.0/9052/52.1/23869/512;0000:08:00.0/5497/-/14500/0;bad/1/2"),
-                         {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20},
-                          "0:8:0.0": {"expert_slots": 5497, "h2d_gbps": None, "experts": 14500 << 20, "kv": 0}})
+                         {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20,
+                                      "weights": None, "workspace": None, "runtime": None},
+                          "0:8:0.0": {"expert_slots": 5497, "h2d_gbps": None, "experts": 14500 << 20, "kv": 0,
+                                      "weights": None, "workspace": None, "runtime": None}})
+        # the newer 8-field line adds the per-card device-memory breakdown
+        self.assertEqual(parse_cards("0000:01:00.0/9052/52.1/23869/512/3000/500/200"),
+                         {"0:1:0.0": {"expert_slots": 9052, "h2d_gbps": 52.1, "experts": 23869 << 20, "kv": 512 << 20,
+                                      "weights": 3000 << 20, "workspace": 500 << 20, "runtime": 200 << 20}})
         self.assertEqual(parse_l3("0-2,8;3-4"), [[0, 1, 2, 8], [3, 4]])
         info = {"cards": "0000:01:00.0/9052/52.1/20480/-;0000:08:00.0/5497/-/10240/0", "cpu_l3": "0-1;2-3", "expert_slots": 388}
         cards, l3 = engine_facts(info)
@@ -218,13 +224,36 @@ class Hardware(unittest.TestCase):
         static = {"gpus": [{"index": 0, "bus": "0000:01:00.0"}, {"index": 1, "bus": "00000000:08:00.0"}]}
         hw = hardware_view(now, static, {"ram_experts_mib": 60 << 10}, cards, l3)
         self.assertEqual([(g["expert_slots"], g["h2d_gbps"]) for g in hw["gpus"]], [(9052, 52.1), (5497, None)])
-        self.assertEqual([g["vram_parts"] for g in hw["gpus"]], [{"experts": 20 << 30, "kv": None, "other": 10 << 30},
-                                                                 {"experts": 10 << 30, "kv": 0, "other": 2 << 30}])
+        self.assertEqual([g["vram_parts"] for g in hw["gpus"]], [{"experts": 20 << 30, "kv": None, "weights": None, "workspace": None, "runtime": None, "other": 10 << 30},
+                                                                 {"experts": 10 << 30, "kv": 0, "weights": None, "workspace": None, "runtime": None, "other": 2 << 30}])
         self.assertEqual(hw["cpu_ccd"], [20.0, 50.0])
         self.assertEqual(hw["ram_parts"], {"experts": 60 << 30, "page_cache": 20 << 30, "other": 40 << 30})
         self.assertNotIn("cpu_cores", hw)
         bare = hardware_view({"gpus": [{"index": 0}], "ram_used": 1, "ram_cached": None}, {}, {}, {}, [])
         self.assertEqual((bare["cpu_ccd"], bare["ram_parts"], bare["gpus"][0]["expert_slots"]), (None, None, None))
+
+    def test_the_runtime_splits_into_basalt_and_other_apps_by_card_luid(self):
+        # parse_card_luids maps each card's bus to the lowercase-hex WDDM LUID the engine emits
+        luids = parse_card_luids("0000:01:00.0/f206;0000:03:00.0/11ec9")
+        self.assertEqual(luids, {"0:1:0.0": "f206", "0:3:0.0": "11ec9"})
+        info = {"cards": "0000:01:00.0/100/50.0/1000/500/200/100/2000", "card_luids": "0000:01:00.0/f206"}
+        cards, l3 = engine_facts(info)
+        self.assertEqual(cards["0:1:0.0"]["luid"], "f206")
+        now = {"gpus": [{"index": 0, "mem_used": 4800 << 20}]}
+        static = {"gpus": [{"index": 0, "bus": "0000:01:00.0"}]}
+        procs = {"f206": [{"pid": 11, "name": "dwm", "bytes": 300 << 20},
+                          {"pid": 10, "name": "brave", "bytes": 600 << 20}]}
+        g = hardware_view(now, static, info, cards, l3, procs=procs)["gpus"][0]
+        self.assertEqual(g["vram_parts"]["basalt_runtime"], 1100 << 20)
+        self.assertEqual(g["vram_parts"]["other_apps"], 900 << 20)
+        self.assertEqual(g["vram_parts"]["other"], 1000 << 20)
+        self.assertNotIn("runtime", g["vram_parts"])
+        self.assertEqual(g["gpu_processes"], procs["f206"])
+        # a card with no other apps keeps its runtime whole and gets no list
+        g2 = hardware_view(now, static, info, cards, l3, procs={})["gpus"][0]
+        self.assertEqual(g2["vram_parts"]["runtime"], 2000 << 20)
+        self.assertNotIn("basalt_runtime", g2["vram_parts"])
+        self.assertNotIn("gpu_processes", g2)
 
 
 class Served(unittest.TestCase):

@@ -462,6 +462,12 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .hw-g, .hw-s { min-height: 0; }
 .hw-s { display: flex; flex-direction: column; gap: clamp(12px, calc(2.4 * var(--vh)), 26px); }
 .hw-s .blk { display: flex; flex-direction: column; gap: 8px; }
+/* the per-card other-processes VRAM list: name at the left, its resident bytes at the right */
+.gpu .gproc-blk { display: flex; flex-direction: column; gap: 6px; }
+.gproc { display: flex; flex-direction: column; gap: 3px; }
+.gproc .gp { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; min-width: 0; font: 400 var(--fs-meta)/1.35 var(--font-sans); color: var(--fg-3); }
+.gproc .gp em { font-style: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gproc .gp b { font: 500 var(--fs-meta)/1.35 var(--font-mono); color: var(--fg-2); white-space: nowrap; }
 .hw-s > * { flex: none; }
 .ccd { display: grid; grid-template-columns: 52px 1fr 40px; align-items: center; gap: 10px; font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--fg-3); }
 .ccd .bar4 { grid-column: auto; }
