@@ -19,6 +19,7 @@
 #include "basalt/core/route_report.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
@@ -145,6 +146,16 @@ bool Verifier::dm_init(std::string& err) {
     if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
         ok = cudaMalloc((void**) &d->route_counts, 8 * 8) == cudaSuccess && cudaMemset(d->route_counts, 0, 8 * 8) == cudaSuccess;
     if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
+    {   // the tables' figure for the memory ledger, on this verifier's card (init ran on device_): what each malloc
+        // took, the optional ones counted by their pointer (a null one was never allocated)
+        uint64_t tb = (uint64_t) LE * 4 * 2 + sizeof(DmPlan) + 64 + dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff) +
+                      (kDmCap + 1) * 4 + d->xq_stride + (uint64_t) d->rings * 16 + 4 + (uint64_t) (d->rings + 1) * 4 +
+                      (uint64_t) LE * 8;
+        if (d->slot_off != nullptr) tb += (uint64_t) hits_.n_slots * 8;
+        if (d->wstat != nullptr) tb += (uint64_t) kDmStatWords * 8;
+        if (d->route_counts != nullptr) tb += 64;
+        basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Tables, tb);
+    }
     d->rows_words = (size_t) (T * K * N);
     d->tags = d->wstat == nullptr;
     d->shadow0.assign((size_t) LE, INT32_MIN);
@@ -208,6 +219,11 @@ bool Verifier::dm_init(std::string& err) {
         d->tag = true;
         for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
         if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
+        {   // the peer's tables' figure for the memory ledger, on the peer's card (the block above ran on d->pdev)
+            const uint64_t tb = (uint64_t) LE * 8 + ls.size() * sizeof(NativeExpertLayout) +
+                                dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff) + 64;
+            basalt::models::qwen4exp::MemLedger::add(d->pdev, basalt::models::qwen4exp::MemCat::Tables, tb);
+        }
         d->shadow1.assign((size_t) LE, INT32_MIN);
         if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
             basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
@@ -251,6 +267,12 @@ bool Verifier::dm_init(std::string& err) {
             }
             x.shadow.assign((size_t) LE, INT32_MIN);
             if (!ok) { err = "verify: device-planned MoE buffers of a further peer"; return false; }
+            {   // the further peer's figures for the memory ledger: its residency read on CUDA0's card, its tables on its own
+                basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Tables, (uint64_t) LE * 4);
+                const uint64_t tb = (uint64_t) LE * 8 + ls.size() * sizeof(NativeExpertLayout) +
+                                    dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff) + 64;
+                basalt::models::qwen4exp::MemLedger::add(x.dev, basalt::models::qwen4exp::MemCat::Tables, tb);
+            }
         }
     }
     if (d->pdev >= 0) {

@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -142,10 +143,18 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_gm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
-    if (arena_b_) cudaFree(arena_b_);
+    if (arena_b_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Tables, arena_b_bytes_);
+        arena_b_bytes_ = 0;
+        cudaFree(arena_b_);
+    }
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
-    if (lp_buf_) cudaFree(lp_buf_);
+    if (lp_buf_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Tables, lp_buf_bytes_);
+        lp_buf_bytes_ = 0;
+        cudaFree(lp_buf_);
+    }
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_segb_) cudaFreeHost(h_segb_);
     if (h_segf_) cudaFreeHost(h_segf_);
@@ -188,7 +197,10 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
-    if (arena_) cudaFree(arena_);
+    if (arena_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Workspace, arena_held_);
+        cudaFree(arena_);
+    }
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
@@ -213,8 +225,17 @@ void Verifier::give_back() {
     exec_bm_.clear();
     commit_bm_.clear();
     bm_used_.clear();
-    if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
-    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (arena_b_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Tables, arena_b_bytes_);
+        arena_b_bytes_ = 0;
+        cudaFree(arena_b_);
+        arena_b_ = nullptr;
+    }
+    if (arena_) {
+        basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Workspace, arena_held_);
+        cudaFree(arena_);
+        arena_ = nullptr;
+    }
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -445,6 +466,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, arena_b);
+    basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Workspace, arena_b);
     {   // two stamps a layer around the staged copies of a batch window (read between windows to measure the link under load)
         const size_t nst = (size_t) g.n_layers * 2;
         if (cudaMalloc((void**) &link_st_, nst * 8) != cudaSuccess) { link_st_ = nullptr; (void) cudaGetLastError(); }

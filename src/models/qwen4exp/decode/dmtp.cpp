@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,14 @@ DmtpDrafter::~DmtpDrafter() {
 void* DmtpDrafter::dev(size_t bytes, bool& ok) {
     void* const p = core::device_take(allocs_, bytes, ok);
     if (!p) (void) cudaGetLastError();
+    else {
+        // as Dflash2Drafter::dev: the drafter's device tables are the runtime residual's nameable part (a pack runs
+        // one drafter or the other, so both count their takes the same way)
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        basalt::models::qwen4exp::MemLedger::add(dev, basalt::models::qwen4exp::MemCat::Draft,
+                                                 std::max<size_t>(bytes, 16));
+    }
     return p;
 }
 

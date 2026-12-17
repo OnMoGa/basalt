@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "basalt/model/batch_check.hpp"
@@ -37,6 +38,48 @@ std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
 basalt::program::serve::LookupCounts Engine::lookup_counts() {
     const basalt::core::ExpertDispatch& d = drive.d;   // DONE's counts (done_counts)
     return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
+}
+
+// the device bytes the engine's own allocations hold on each card (the load/serve ledger): the non-expert weights and
+// the workspace.  The CUDA runtime's own (context, graphs, modules) is no allocation the engine can count, so it stays
+// -1: the shared server takes it from what is left of the card's used memory (session_write.cpp card_facts).
+std::vector<basalt::model::ModelSession::CardMem> Engine::mem_by_card() const {
+    std::vector<basalt::model::ModelSession::CardMem> out;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const auto add = [&](int d) {
+        for (const auto& e : out)
+            if (e.device == d) return;
+        out.push_back({d, (int64_t) MemLedger::bytes(d, MemCat::Weights), (int64_t) MemLedger::bytes(d, MemCat::Workspace), -1});
+    };
+    add(dev);
+    for (const auto& st : stages) add(st->dev);
+    if (peer.valid()) add(peer.device());
+    for (const auto& xpe : xpeers)
+        if (xpe && xpe->valid()) add(xpe->device());
+    return out;
+}
+
+// the nameable parts of each card's Basalt-runtime residual (the ledger's three runtime categories): the speculative
+// decoder's tables, the other untagged decode/serve tables and the sessions' state bytes.  Read from the ledger's
+// cached counters - no device query but the current one, no walk of the allocations - so a stats tick stays cheap;
+// the figures move only where the engine allocates (a load, a window resize, a slot's first request).
+std::vector<basalt::model::ModelSession::CardParts> Engine::runtime_parts_by_card() const {
+    std::vector<basalt::model::ModelSession::CardParts> out;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    const auto add = [&](int d) {
+        for (const auto& e : out)
+            if (e.device == d) return;
+        out.push_back({d, (int64_t) MemLedger::bytes(d, MemCat::Draft), (int64_t) MemLedger::bytes(d, MemCat::Tables),
+                       (int64_t) MemLedger::bytes(d, MemCat::SessionState)});
+    };
+    add(dev);
+    for (const auto& st : stages) add(st->dev);
+    if (peer.valid()) add(peer.device());
+    for (const auto& xpe : xpeers)
+        if (xpe && xpe->valid()) add(xpe->device());
+    return out;
 }
 
 // an expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
@@ -205,6 +248,9 @@ Engine::~Engine() {
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
         (void) cudaDeviceSynchronize();
+        int led = 0;
+        (void) cudaGetDevice(&led);
+        MemLedger::sub(led, MemCat::Workspace, p.own_bytes);
         cudaFree(p.own);
         p.own = nullptr;
         p.own_bytes = 0;

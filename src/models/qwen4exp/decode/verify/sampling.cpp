@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <exception>
@@ -137,20 +138,26 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
     if (!head_exact_again()) { err = "resample_row: the exact head failed"; return false; }   // the mask reads every row
     if (allow_mask != nullptr) {
         const size_t bytes = want_words * sizeof(uint32_t);
+        const bool fresh = row_mask_device_ == nullptr;
         // on cs_ itself: the stream does not order against a plain cudaMemcpy, so the draw could read the previous mask
         if ((!row_mask_device_ && cudaMalloc((void**) &row_mask_device_, bytes) != cudaSuccess) ||
             cudaMemcpyAsync(row_mask_device_, allow_mask, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "resample_row: the mask upload failed";
             return false;
         }
+        if (fresh)   // the memory ledger's figure of the mask, on the card the run is on (device_)
+            basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Tables, bytes);
     }
     if (bias != nullptr) {
         const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+        const bool fresh = row_bias_device_ == nullptr;
         if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
             cudaMemcpyAsync(row_bias_device_, bias, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "resample_row: the bias upload failed";
             return false;
         }
+        if (fresh)
+            basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Tables, bytes);
     }
     // a batch window's row draws with its own slot's sampling and position, as the window drew it
     basalt::kernels::SamplerParams sp;
@@ -184,12 +191,18 @@ bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float*
     const OnDevice on_device(device_);
     if (head_screened_ && (!bounded || tp_peer_ != nullptr) && !head_exact_again()) return false;
     if (lp_cap_ < (size_t) n) {
-        if (lp_buf_ != nullptr) cudaFree(lp_buf_);
+        if (lp_buf_ != nullptr) {   // a wider request's scratch replaces the old one: the ledger's figure moves with it
+            basalt::models::qwen4exp::MemLedger::sub(device_, basalt::models::qwen4exp::MemCat::Tables, lp_buf_bytes_);
+            lp_buf_bytes_ = 0;
+            cudaFree(lp_buf_);
+        }
         lp_buf_ = nullptr;
         lp_cap_ = 0;
         const size_t floats = basalt::kernels::row_logprobs_scratch_floats(n, (int) n_vocab_) + (size_t) n * (kLogprobStride + 1);
         if (cudaMalloc((void**) &lp_buf_, floats * sizeof(float)) != cudaSuccess) return false;
         lp_cap_ = (size_t) n;
+        lp_buf_bytes_ = (uint64_t) floats * sizeof(float);
+        basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Tables, lp_buf_bytes_);
     }
     float* d_out = lp_buf_ + basalt::kernels::row_logprobs_scratch_floats((int) lp_cap_, (int) n_vocab_);
     int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + lp_cap_ * kLogprobStride);

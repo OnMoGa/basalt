@@ -189,7 +189,9 @@ Under it, the tabs (the number keys in order, `L` for the logs, or `#tab=req|sta
 - Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
   slots, compact rows. With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
-  uptime.
+  uptime; on Windows, each card's VRAM bar splits the CUDA-runtime leftover into Basalt's own runtime and the other apps on
+  that card, and lists those other processes holding its VRAM, biggest first (approximate: memory shared between processes
+  counts for each).
 - Logs: the console lines, all or warnings only. The engine's long cache lines are shown short (`cache: restored 187k tokens in
   912 ms`); the log and `/api/logs` keep the raw line. The footer always shows the newest line and the request and token totals.
 
@@ -208,7 +210,10 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
   leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (Linux only) and `disk_hist`
   (the read rate's last 60 s). In `ram_parts`, `experts` (the expert weights held in RAM) and `other` add up to `ram_used`.
-  The separate `page_cache` reading can include memory the OS counts as available.
+  The separate `page_cache` reading can include memory the OS counts as available. Each card's `gpu_processes` (Windows
+  only) lists the other processes holding that card's VRAM, biggest first, and is approximate: memory shared between
+  processes counts for each. When other apps hold a Windows card's VRAM, its `vram_parts` replaces `runtime` with
+  `basalt_runtime` (Basalt's own share) and `other_apps`.
 - A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative

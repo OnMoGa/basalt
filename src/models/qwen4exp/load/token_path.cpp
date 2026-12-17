@@ -1,4 +1,5 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt_version.h"
 #include "context.hpp"
@@ -59,6 +60,13 @@ int token_path(Context& context) {
             cudaMalloc((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
             basalt::log::error("basalt generate", "the hit path could not allocate its device buffers");
             return 1;
+        }
+        {   // the hit path's tables' figure for the memory ledger, on the card the load runs on
+            int led_dev = 0;
+            (void) cudaGetDevice(&led_dev);
+            MemLedger::add(led_dev, MemCat::Tables,
+                           sb + (uint64_t) K * 4 * 2 + (uint64_t) (g.n_embd / 32) * 34 + (uint64_t) (g.n_embd / 32) * 4 +
+                               (uint64_t) K * g.n_embd * 4);
         }
         drive.d.cache = &xcache;
         drive.d.cache_stream = main_cs;
@@ -148,6 +156,9 @@ int token_path(Context& context) {
         basalt::log::error("basalt generate", "the embedding buffer failed");
         return 1;
     }
+    int led_dev = 0;
+    (void) cudaGetDevice(&led_dev);
+    MemLedger::add(led_dev, MemCat::Tables, (uint64_t) g.n_embd * 4);
     // **`sample_tokens` TAKES DEVICE POINTERS.**  It is a kernel launch; `logits` and `out` are both read and
     // written on the device.  Passing `logits.data()` - the host vector - faults inside the kernel and the
     // error surfaces at the NEXT synchronising call, which here was the next token's `embed_row`, reporting an
@@ -157,6 +168,7 @@ int token_path(Context& context) {
         basalt::log::error("basalt generate", "the sampler output buffer failed");
         return 1;
     }
+    MemLedger::add(led_dev, MemCat::Tables, sizeof(int));
 
     const auto sp = cli::sampling_options(o);
 
@@ -250,6 +262,7 @@ int token_path(Context& context) {
             basalt::log::error("basalt generate", "the device residency table could not be staged");
             return 1;
         }
+        MemLedger::add(led_dev, MemCat::Tables, host_res.size() * sizeof(int32_t) + sizeof(int32_t));
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
         // a file-backed arena: the experts no GPU holds are the ones the CPU pool and the prompt path will read - start
@@ -280,6 +293,7 @@ int token_path(Context& context) {
                 basalt::log::error("basalt generate", "layer split: CUDA%d residency table failed", st->dev);
                 return 1;
             }
+            MemLedger::add(st->dev, MemCat::Tables, host_res.size() * sizeof(int32_t));
         }
         if (context.tp != nullptr && context.tp->active) {
             auto& tp = *context.tp;

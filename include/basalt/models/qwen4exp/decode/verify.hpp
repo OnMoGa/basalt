@@ -658,6 +658,7 @@ private:
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
     void* arena_b_ = nullptr;
+    uint64_t arena_b_bytes_ = 0;   ///< arena_b_'s bytes for the memory ledger (give_back frees it during a run)
     int64_t last_pos_b_[basalt::kernels::kVerifyMaxT] = {};
     bool capture_batch(int R, std::string& err);
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
@@ -691,6 +692,7 @@ private:
     uint32_t* row_mask_device_ = nullptr;   ///< resample_row's packed allow bitmask
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     size_t lp_cap_ = 0;                  ///< its rows
+    uint64_t lp_buf_bytes_ = 0;          ///< lp_buf_'s bytes for the memory ledger (a wider request reallocates it)
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     std::atomic<bool> released_{false};   // release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph

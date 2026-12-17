@@ -5,6 +5,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -17,6 +18,11 @@
 #include <set>
 
 namespace basalt::core {
+
+// the model's device-memory ledger, tagged from the matrices' allocations (the owners live the whole run)
+using MemLedger = basalt::models::qwen4exp::MemLedger;
+using MemCat = basalt::models::qwen4exp::MemCat;
+
 namespace {
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 std::set<std::string> g_elsewhere;      // set_served_elsewhere
@@ -180,8 +186,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         void* slab_base = slab_at;
         if (slab_base == nullptr) {
             void* a = nullptr;
-            if (plan_total > 0 && cudaMalloc(&a, slab_bytes) == cudaSuccess) slab.reset(a);
-            else (void) cudaGetLastError();
+            if (plan_total > 0 && cudaMalloc(&a, slab_bytes) == cudaSuccess) {
+                slab.reset(a);
+                MemLedger::add(load_dev, MemCat::Weights, slab_bytes);
+            } else (void) cudaGetLastError();
             slab_base = slab.get();
         }
         uint64_t slab_used = 0;
@@ -266,7 +274,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 } else {
                     void* allocation = nullptr;
-                    if (cudaMalloc(&allocation, bytes) == cudaSuccess) own.reset(allocation);
+                    if (cudaMalloc(&allocation, bytes) == cudaSuccess) {
+                        own.reset(allocation);
+                        MemLedger::add(load_dev, MemCat::Weights, bytes);
+                    }
                     where = allocation;
                 }
                 if (where == nullptr) {
@@ -296,6 +307,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         const auto status = cudaMalloc(&allocation, basalt::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
         if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
+        MemLedger::add(load_dev, MemCat::Workspace, basalt::kernels::native_q8_1_bytes(max_in));
         // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
         for (auto& item : pending) {

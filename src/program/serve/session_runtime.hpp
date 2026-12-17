@@ -117,6 +117,7 @@ public:
     }
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
+    std::vector<basalt::model::ModelSession::CardParts> runtime_parts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);

@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -20,6 +21,10 @@
 #include "basalt/log.hpp"
 
 namespace basalt::core {
+
+// the model's device-memory ledger, tagged from this head's allocations (it lives the whole run)
+using MemLedger = basalt::models::qwen4exp::MemLedger;
+using MemCat = basalt::models::qwen4exp::MemCat;
 
 NativeHead::~NativeHead() {
     if (i8p_) cudaFree(i8p_);
@@ -116,9 +121,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        MemLedger::add(dev, MemCat::Weights, bytes);
+        MemLedger::add(dev, MemCat::Workspace, basalt::kernels::native_q8_1_bytes((int) n_in, 1));
         // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
-            if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes((int) n_in, n_out)) != cudaSuccess) vproxy_ = nullptr;
+            const uint64_t vp_bytes = basalt::kernels::q6k_vproxy_bytes((int) n_in, n_out);
+            if (cudaMalloc(&vproxy_, vp_bytes) != cudaSuccess) vproxy_ = nullptr;
+            else MemLedger::add(dev, MemCat::Workspace, vp_bytes);
             cudaGetLastError();
         }
         return true;
@@ -163,6 +172,8 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    MemLedger::add(dev, MemCat::Weights, bytes_);
+    MemLedger::add(dev, MemCat::Workspace, basalt::kernels::native_q8_1_bytes((int) n_in, 1));
     const int file = reads.file(r.path);
     const uint64_t codes = (uint64_t) n_in_ * (uint64_t) n_out_;
     LoadItem c;
@@ -299,6 +310,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
+            MemLedger::add(it.device, MemCat::Weights, bytes_);
         } else {
             it.host = (uint8_t*) host_;
             reads.add(it);
@@ -313,6 +325,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             if (cudaMalloc(&hot_, (size_t) n_hot * row_) == cudaSuccess) {
                 n_hot_ = n_hot;
                 cudaGetDevice(&hot_device_);
+                MemLedger::add(hot_device_, MemCat::Weights, (size_t) n_hot * row_);
                 LoadItem hot;   // copied from the table once it has landed
                 hot.from = (const uint8_t*) host_;
                 hot.bytes = (uint64_t) n_hot * row_;

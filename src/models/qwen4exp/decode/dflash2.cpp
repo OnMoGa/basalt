@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -79,6 +80,15 @@ Dflash2Drafter::~Dflash2Drafter() {
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
     void* const p = core::device_take(allocs_, bytes, ok);
     if (!p) (void) cudaGetLastError();
+    else {
+        // the drafter's device tables are the runtime residual's nameable part: count them on the card they land on
+        // (device_take rounds a take up to 16, so count what it allocated).  The ledger is the cache: the figure
+        // moves here, at the allocations, never on a stats tick.
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        basalt::models::qwen4exp::MemLedger::add(dev, basalt::models::qwen4exp::MemCat::Draft,
+                                                 std::max<size_t>(bytes, 16));
+    }
     return p;
 }
 
@@ -216,6 +226,11 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
         err = std::string("dflash2: zeroing a session's rings: ") + cudaGetErrorString(cudaGetLastError());
         cudaFree(p);
         return false;
+    }
+    {   // the ring set is the drafter's on the card it lands on (dev() counts the rest of the drafter's tables)
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        basalt::models::qwen4exp::MemLedger::add(dev, basalt::models::qwen4exp::MemCat::Draft, bytes);
     }
     allocs_.push_back(p);
     uint8_t* base = (uint8_t*) p;

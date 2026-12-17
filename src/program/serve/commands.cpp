@@ -54,6 +54,30 @@ bool is_request_line(const std::string& line) {
            line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
            line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
 }
+
+// The WDDM adapter LUID of a CUDA device, read once per device on first need and kept: the field is stable for the
+// machine's life, so cudaGetDeviceProperties is no per-tick call.  Windows only (kBoundHostRegistration, the WDDM
+// marker ram_load.cpp reads the same field under): the field is undefined on other platforms and under TCC
+// (driver_types.h), so only there does the card_luids= line it feeds go out.  0 when the read failed or gave none -
+// kept as read, so no read is made again.  Command thread only, as stats_tick is.
+[[maybe_unused]] uint64_t wddm_luid(int device) {
+    static std::vector<uint64_t> luids;   // per device: its LUID; ~0: not read yet (a real LUID is neither)
+    if (device < 0) return 0;
+    if ((size_t) device >= luids.size()) luids.resize((size_t) device + 1, ~uint64_t(0));
+    uint64_t& cached = luids[(size_t) device];
+    if (cached != ~uint64_t(0)) return cached;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        (void) cudaGetLastError();   // read here: an error left set would be reported by the next unrelated call that checks
+        return cached = 0;
+    }
+    // The eight bytes are the adapter LUID in memory order - LowPart then HighPart, little-endian, as the DXGI
+    // comparison in platform::pin_budget reads them.
+    const uint8_t* b = (const uint8_t*) prop.luid;
+    const uint64_t low = (uint64_t) b[0] | ((uint64_t) b[1] << 8) | ((uint64_t) b[2] << 16) | ((uint64_t) b[3] << 24);
+    const uint64_t high = (uint64_t) b[4] | ((uint64_t) b[5] << 8) | ((uint64_t) b[6] << 16) | ((uint64_t) b[7] << 24);
+    return cached = (high << 32) | low;
+}
 }  // namespace
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
@@ -145,16 +169,40 @@ void Runtime::stats_tick(bool force) {
     if (expert_map(total, homes, routed)) out += ConsoleStats::map_line("experts", total, homes, routed);
     else if (weight_map(total, homes, routed)) out += ConsoleStats::map_line("weights", total, homes, routed);
     std::string cards;
+    std::string luids;
+    std::string parts;
+    const std::vector<basalt::model::ModelSession::CardParts> rp = runtime_parts();   // the ledger's cached counters
     for (const CardFacts& c : card_facts()) {
-        char bus[32] = {}, gbps[32] = "-";
+        char bus[32] = {};
         if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) continue;
-        if (c.h2d_gbps > 0) std::snprintf(gbps, sizeof gbps, "%.1f", c.h2d_gbps);
-        cards += (cards.empty() ? "" : ";") + std::string(bus) + "/" + std::to_string(c.expert_slots) + "/" + gbps + "/" +
-                 std::to_string(c.expert_bytes >> 20) + "/" + (c.kv_bytes >= 0 ? std::to_string(c.kv_bytes >> 20) : "-");
+        cards += (cards.empty() ? "" : ";") + card_fields(bus, c);
+        if constexpr (platform::kBoundHostRegistration) {   // Windows: the WDDM LUID each card answers to, so the
+            // server can map the performance counters' per-process memory (named by adapter LUID) to a card
+            if (const uint64_t luid = wddm_luid(c.device); luid)
+                luids += (luids.empty() ? "" : ";") + card_luid_fields(bus, luid);
+        }
+        // the runtime_parts= line's entry for this card, over the same cards: what the model names, 0 where it names none
+        int64_t draft = 0, tables = 0, state = 0;
+        for (const auto& p : rp)
+            if (p.device == c.device) {
+                draft = p.draft_bytes;
+                tables = p.table_bytes;
+                state = p.state_bytes;
+                break;
+            }
+        parts += (parts.empty() ? "" : ";") + runtime_part_fields(bus, draft, tables, state);
     }
     if (!cards.empty() && cards != cards_sent_) {
         cards_sent_ = cards;
         out += "INFO cards=" + cards + "\n";
+    }
+    if (!luids.empty() && luids != card_luids_sent_) {
+        card_luids_sent_ = luids;
+        out += "INFO card_luids=" + luids + "\n";
+    }
+    if (!parts.empty() && parts != runtime_parts_sent_) {
+        runtime_parts_sent_ = parts;
+        out += "INFO runtime_parts=" + parts + "\n";
     }
     if (out.empty()) return;
     std::fputs(out.c_str(), stdout);

@@ -6,6 +6,7 @@ import time
 from serve.engine.console import engine_facts, hardware_view
 from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ, RATE_MIN_SPAN_S, RATE_WINDOW_S,
                                 REQUESTS_SHOWN, spill_of)
+from serve.util import wddm
 
 
 def pool_kv(kvs: list[dict]) -> dict:
@@ -259,13 +260,14 @@ class ServiceStatus:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
         console = getattr(self.engine, "console", None)
+        hw = hardware_view(tel["now"], tel["static"], info, cards, l3, procs=wddm.by_luid())
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "started": int(self.started_at), "totals": totals,
                 "conversation": dict(getattr(self.engine, "conversation", None) or {}),
-                "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
+                "hardware": hw, "hardware_static": tel["static"],
                 "history": tel["history"]}
 
     def prom_snapshot(self) -> dict:

@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
@@ -14,6 +15,9 @@ int vision(Context& context) {
     auto& K = *context.K;
     auto& wt = *context.wt;
     auto& ss = *context.ss;
+    // the ledger's device: this phase's allocations land on the current one (the main card)
+    int led_dev = 0;
+    (void) cudaGetDevice(&led_dev);
 
     // ================================ THE PLE ================================
     //
@@ -161,6 +165,8 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the PLE buffers failed");
             return 1;
         }
+        MemLedger::add(led_dev, MemCat::Weights, (size_t) basalt::kernels::ple_n_embd() * 4);
+        MemLedger::add(led_dev, MemCat::Workspace, basalt::core::ple_run_scratch_bytes());
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
         if (context.tp != nullptr && context.tp->active) {
@@ -203,6 +209,8 @@ int vision(Context& context) {
                 basalt::log::error("basalt generate", "TP=2 rank 1: PLE buffers failed");
                 return 1;
             }
+            MemLedger::add(tp.dev, MemCat::Weights, (size_t) basalt::kernels::ple_n_embd() * 4);
+            MemLedger::add(tp.dev, MemCat::Workspace, basalt::core::ple_run_scratch_bytes());
             tp.ss.ple.emb_dev = tp.ple_emb_dev;
             tp.ss.ple.scratch = tp.ple_scratch;
         }
@@ -231,6 +239,7 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
             return 1;
         }
+        MemLedger::add(led_dev, MemCat::Workspace, tmp_bytes);
         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
@@ -239,6 +248,7 @@ int vision(Context& context) {
         basalt::vision::patchify(planar, sz, geo, patches);
         const bool warm = vis_enc.encode(patches, sz, out);
         vis_enc.detach();
+        MemLedger::sub(led_dev, MemCat::Workspace, tmp_bytes);
         cudaFree(tmp);
         if (!warm) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
@@ -257,6 +267,7 @@ int vision(Context& context) {
         basalt::log::error("basalt generate", "the parts buffer failed");
         return 1;
     }
+    MemLedger::add(led_dev, MemCat::Workspace, (size_t) K * g.n_embd * 4);
 
     basalt::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
 

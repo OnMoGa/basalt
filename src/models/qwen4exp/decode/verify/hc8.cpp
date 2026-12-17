@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -19,6 +20,9 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+// the model's device-memory ledger, tagged from the FP8 hyper-connection matrices' allocations (they live the whole run)
+using MemLedger = basalt::models::qwen4exp::MemLedger;
+using MemCat = basalt::models::qwen4exp::MemCat;
 
 const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads) {
     const Hc8Copy* c = hc8_find(name, rows, cols);
@@ -81,10 +85,16 @@ uint64_t hc_fp8_bytes(int64_t lb, int64_t le) {
 
 bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err) {
     const uint64_t bytes = hc_fp8_bytes(lb, le);
-    if (at == nullptr && bytes > 0 && cudaMalloc((void**) &at, bytes) != cudaSuccess) {
+    const bool owns = at == nullptr && bytes > 0;   // a caller's own block is no engine allocation
+    if (owns && cudaMalloc((void**) &at, bytes) != cudaSuccess) {
         cudaGetLastError();
         err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
         return false;
+    }
+    if (owns) {
+        int led = 0;
+        cudaGetDevice(&led);
+        MemLedger::add(led, MemCat::Weights, bytes);
     }
     for (const auto& [name, c] : hc_fp8_all()) {
         if (name.rfind("mtp.", 0) == 0) continue;
@@ -109,6 +119,9 @@ const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPla
         cudaGetLastError();
         return nullptr;
     }
+    int led = 0;
+    cudaGetDevice(&led);
+    MemLedger::add(led, MemCat::Weights, fp8_room(*c));
     fp8_read_into(*c, at, reads);
     return at;
 }

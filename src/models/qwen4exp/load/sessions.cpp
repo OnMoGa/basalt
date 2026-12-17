@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -124,6 +125,7 @@ int sessions(Context& context) {
                          (unsigned long long) (total_b >> 20));
             return 1;
         }
+        MemLedger::add(st.dev, MemCat::Weights, pool_s);
         if (basalt::core::hc_fp8_loaded()) {   // its layers' FP8 hyper-connection matrices (and the head's)
             const int64_t lb = stage_trim ? split_at[i] : 0;
             const int64_t le = stage_trim && i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
@@ -148,6 +150,8 @@ int sessions(Context& context) {
                                    (double) bytes / 1048576.0);
                 return 1;
             }
+            MemLedger::add(st.dev, MemCat::Weights, bytes);
+            MemLedger::add(st.dev, MemCat::Workspace, basalt::kernels::native_q8_1_bytes(8192));
             if (!i8.place(*context.model_file, st.wt, (uint8_t*) st.i8, lb, le, false, st.dev, st.i8_q8_1, *context.reads, err)) {
                 basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
                 return 1;
@@ -184,6 +188,7 @@ int sessions(Context& context) {
                 return 1;
             }
             basalt::kernels::mrope_table_set(st.mrope);
+            MemLedger::add(st.dev, MemCat::Workspace, mrope_host.size() * sizeof(int32_t));
         }
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)
         st.pcie_frac = o.pcie_frac;
@@ -293,11 +298,14 @@ int sessions(Context& context) {
     {
         const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+        // (the session state is the runtime residual's own nameable part: an elastic KV counts its KV portion, the
+        // ledger's SessionState figure names the rest)
         if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
         solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
+        MemLedger::add(0, MemCat::SessionState, solo_kv_bytes);
         if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
@@ -377,6 +385,7 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: the session state failed", st.dev);
             return 1;
         }
+        MemLedger::add(st.dev, MemCat::SessionState, basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le));
         basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
                                        basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
         const bool last = i + 1 == stages.size();
@@ -583,6 +592,7 @@ int sessions(Context& context) {
                     u->ple_prev[0] = u->ple_prev[1] = u->ple_token = -1;
                 } else {
                     u.get_deleter().buf = buf;
+                    MemLedger::add(dev, MemCat::SessionState, bytes);   // a lazy slot's state is the KV floor's, counted there
                     basalt::core::slot_state_zero(*u, g, nullptr);
                 }
                 bslot_ss[k].push_back(std::move(u));

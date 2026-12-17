@@ -4,6 +4,9 @@
 #include "park_mount.hpp"
 #include "session_runtime.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
+
 #include <cstdint>
 #include <vector>
 
@@ -21,7 +24,37 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
     for (const auto& s : sessions_) mapped.push_back(s->kv_by_card());
     const std::vector<int64_t> kv = card_kv_bytes(devices, mapped, sessions_[0]->kv_unmapped_by_card());
     for (size_t i = 0; i < out.size(); ++i) out[i].kv_bytes = kv[i];
+    // the model's own count of the card's non-expert bytes (its weights and workspace); a model that tracks none
+    // leaves the three at -1
+    const std::vector<basalt::model::ModelSession::CardMem> mem = sessions_[0]->mem_by_card();
+    for (size_t i = 0; i < out.size(); ++i)
+        for (const basalt::model::ModelSession::CardMem& m : mem)
+            if (m.device == out[i].device) {
+                out[i].weights_bytes = m.weights_bytes;
+                out[i].workspace_bytes = m.workspace_bytes;
+                break;
+            }
+    // The CUDA runtime's figure is what the card's used memory leaves beside the experts, the KV and the two the model
+    // counts: the context, the graphs and the lazily loaded modules, which no allocation of the engine tags.  It is
+    // read device-wide, so it holds whatever else the card holds too - an engine that counts its own bytes assumes
+    // that is nothing; where the remainder is negative (or a figure is unknown) the runtime says "-" rather than
+    // blame the driver for another process's bytes.
+    for (CardFacts& c : out) {
+        if (c.kv_bytes < 0 || c.weights_bytes < 0 || c.workspace_bytes < 0) continue;
+        const basalt::core::OnDevice on(c.device);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || total_b < free_b) continue;
+        const int64_t rest = (int64_t) (total_b - free_b) - (int64_t) c.expert_bytes - c.kv_bytes - c.weights_bytes -
+                             c.workspace_bytes;
+        c.runtime_bytes = rest >= 0 ? rest : -1;
+    }
     return out;
+}
+
+/// The nameable parts of each card's Basalt-runtime residual, as the model's ledger counts them (the shared server
+/// sends them as the INFO runtime_parts= line).
+std::vector<basalt::model::ModelSession::CardParts> SessionRuntime::runtime_parts() {
+    return sessions_[0]->runtime_parts_by_card();
 }
 
 /// The session's conversation as an image: its running state and its positional state by layer.

@@ -946,6 +946,10 @@ Session::ExpertCounts Session::expert_counts() const {
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return e_.cards_experts(); }
 
+std::vector<Session::CardMem> Session::mem_by_card() const { return e_.mem_by_card(); }
+
+std::vector<Session::CardParts> Session::runtime_parts_by_card() const { return e_.runtime_parts_by_card(); }
+
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     return e_.expert_map(total, homes, routed);
 }

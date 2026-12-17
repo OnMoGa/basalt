@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
@@ -130,6 +131,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     arena_b_ = d;
+    arena_b_bytes_ = at.bytes;   // the ledger's figure of it: give_back frees it during a run (init ran on device_)
+    basalt::models::qwen4exp::MemLedger::add(device_, basalt::models::qwen4exp::MemCat::Tables, at.bytes);
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + at.tail_snap);
     segb_ = (basalt::kernels::SegRow*) ((uint8_t*) d + at.segb);

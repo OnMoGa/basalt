@@ -301,18 +301,59 @@ def norm_bus(bus) -> str:
 
 
 def parse_cards(words) -> dict[str, dict]:
-    """INFO cards=<bus>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->;... as
-    {bus: {expert_slots, h2d_gbps, experts, kv}} (experts and kv in bytes; kv None when the engine does not say)."""
+    """INFO cards=<bus>/<expert slots>/<GB/s or ->/<expert MiB>/<KV MiB or ->>/<weights MiB or ->/<workspace MiB or ->/
+    <runtime MiB or ->;... as {bus: {expert_slots, h2d_gbps, experts, kv, weights, workspace, runtime}} (bytes; None when
+    the engine does not say). weights/workspace/runtime are the newer per-card device-memory breakdown; a 5-field line
+    (an engine that does not report them yet) leaves the three None."""
     out = {}
     for part in str(words or "").split(";"):
         f = part.split("/")
-        if len(f) != 5:
+        if len(f) not in (5, 8):
             continue
         try:
-            out[norm_bus(f[0])] = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
-                                   "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20}
+            d = {"expert_slots": int(f[1]), "h2d_gbps": None if f[2] == "-" else float(f[2]),
+                 "experts": int(f[3]) << 20, "kv": None if f[4] == "-" else int(f[4]) << 20,
+                 "weights": None, "workspace": None, "runtime": None}
+            if len(f) == 8:
+                d["weights"] = None if f[5] == "-" else int(f[5]) << 20
+                d["workspace"] = None if f[6] == "-" else int(f[6]) << 20
+                d["runtime"] = None if f[7] == "-" else int(f[7]) << 20
+            out[norm_bus(f[0])] = d
         except ValueError:
             continue
+    return out
+
+
+def parse_card_luids(words) -> dict[str, str]:
+    """INFO card_luids=<bus>/<luid>;<bus>/<luid>;... as {bus: luid}: each card's WDDM adapter LUID in
+    the lowercase hex the engine emits and the Windows performance-counter instance names carry, so the
+    server can match the processes sitting on a card to it."""
+    out = {}
+    for part in str(words or "").split(";"):
+        bus, sep, luid = part.partition("/")
+        if sep and bus and luid:
+            out[norm_bus(bus)] = luid
+    return out
+
+
+def parse_runtime_parts(words) -> dict[str, dict]:
+    """INFO runtime_parts=<bus>/<draft MiB>/<tables MiB>/<state MiB>;... as {bus: {"draft": bytes, "tables": bytes,
+    "state": bytes}}: the CUDA runtime's nameable parts on the card — the speculative decoder's tables, its other
+    decode/serve tables and its sessions' state bytes — in whole MiB (bytes = MiB << 20, as the cards= line's
+    figures).  Malformed entries are skipped."""
+    out = {}
+    for part in str(words or "").split(";"):
+        f = part.split("/")
+        if len(f) != 4:
+            continue
+        bus = norm_bus(f[0])
+        if not bus:
+            continue
+        try:
+            draft, tables, state = (int(x) for x in f[1:4])
+        except ValueError:
+            continue
+        out[bus] = {"draft": draft << 20, "tables": tables << 20, "state": state << 20}
     return out
 
 
@@ -353,28 +394,51 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
     for bus, slots in parse_peer_slots(info.pop("peer_slots", None)).items():
         if bus in cards:
             cards[bus]["peer_slots"] = slots
+    for bus, luid in parse_card_luids(info.pop("card_luids", None)).items():
+        if bus in cards:
+            cards[bus]["luid"] = luid
+    for bus, parts in parse_runtime_parts(info.pop("runtime_parts", None)).items():
+        if bus in cards:
+            cards[bus]["runtime_parts"] = parts
     l3 = parse_l3(info.pop("cpu_l3", None))
     if cards:
         info["expert_slots"] = sum(c["expert_slots"] for c in cards.values())
     return cards, l3
 
 
-def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
+def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]], procs: dict | None = None) -> dict:
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
-    slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
+    slots, the KV cache, and — when the engine reports them — its weights, workspace and CUDA runtime on the card, the
+    runtime further split into Basalt's own and the other apps' when `procs` — the {luid: processes} of serve.util.wddm —
+    says who else sits on that card; "other" is what is left unaccounted), the load of each L3 group of processors (a
+    CCD), and used RAM split into the engine's expert tier and the rest.  A card that carries the engine's nameable
+    runtime parts (draft, tables, state) gets them as `runtime_parts`, for the VRAM bar's residual-segment tooltip."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []
     for g in hw.get("gpus") or []:
         c = cards.get(bus.get(g.get("index")), {})
         used, parts = g.get("mem_used"), None
+        card_procs = procs.get(c.get("luid"), []) if procs and c.get("luid") else []
+        other_bytes = sum(p["bytes"] for p in card_procs)
         if c and isinstance(used, int):
             kv = c["kv"] or 0
-            parts = {"experts": c["experts"], "kv": c["kv"], "other": max(0, used - c["experts"] - kv)}
+            weights, workspace, runtime = c.get("weights"), c.get("workspace"), c.get("runtime")
+            other = max(0, used - c["experts"] - kv - (weights or 0) - (workspace or 0) - (runtime or 0))
+            if runtime is not None and other_bytes > 0:
+                other_apps = min(other_bytes, runtime)      # a card's leftover is never less than the other apps' share
+                parts = {"experts": c["experts"], "kv": c["kv"], "weights": weights, "workspace": workspace,
+                         "basalt_runtime": runtime - other_apps, "other_apps": other_apps, "other": other}
+            else:
+                parts = {"experts": c["experts"], "kv": c["kv"], "weights": weights, "workspace": workspace,
+                         "runtime": runtime, "other": other}
         gpu = {**g, "expert_slots": c.get("expert_slots"), "h2d_gbps": c.get("h2d_gbps"), "vram_parts": parts}
+        if card_procs:
+            gpu["gpu_processes"] = card_procs
         if "peer_slots" in c:
             gpu["peer_slots"] = c["peer_slots"]
+        if "runtime_parts" in c:      # for the VRAM bar's residual-segment tooltip; absent when the engine is silent
+            gpu["runtime_parts"] = c["runtime_parts"]
         gpus.append(gpu)
     hw["gpus"] = gpus
     cores = hw.pop("cpu_cores", None)

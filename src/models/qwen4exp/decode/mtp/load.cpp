@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/models/qwen4exp/mem_ledger.hpp"
 #include "common.hpp"
 
 #include <numeric>
@@ -8,6 +9,9 @@
 namespace basalt::core {
 
 using namespace mtp_detail;
+// the model's device-memory ledger, tagged from the drafter's allocations (it lives the whole run)
+using MemLedger = basalt::models::qwen4exp::MemLedger;
+using MemCat = basalt::models::qwen4exp::MemCat;
 
 namespace {
 
@@ -181,6 +185,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                   (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
+        MemLedger::add(device_, MemCat::Weights, dense_size);
         if (hc8_out) {
             (void) cudaMemset(dense_, 0, (size_t) dense_size);   // the gaps between the matrices read as zero
             for (size_t i = 0; i < tensors_.size(); ++i) {
@@ -213,6 +218,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             return false;
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+        MemLedger::add(device_, MemCat::Weights, bytes);
         LoadItem it;
         it.file = plan.file(files.experts.path);
         it.off = files.experts.offset;
@@ -246,11 +252,13 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             err = "mtp: the K/V state does not fit";
             return false;
         }
+        MemLedger::add(device_, MemCat::Workspace, sb);
         if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
             if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
             basalt::log::warn("basalt mtp", "no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM");
             cudaGetLastError();
             qsa_state_release(st_);
+            MemLedger::sub(device_, MemCat::Workspace, sb);
             cudaFree(state_arena_);
             state_arena_ = nullptr;
             st_ = QsaState{};
@@ -261,6 +269,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 err = "mtp: the K/V state does not fit";
                 return false;
             }
+            MemLedger::add(device_, MemCat::Workspace, sb);
             if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
                 err = "mtp: state init failed";
                 return false;
@@ -387,17 +396,21 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     cudaMemset(arena_, 0, buffers);
     carve_buffers((uint8_t*) arena_, g, T, K);
     vram_ += buffers;
+    MemLedger::add(device_, MemCat::Workspace, buffers);
     if (n_stores_ > 0) {   // (staging_bytes counts these)
         if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
         vram_ += T * HC * N * sizeof(float);
+        MemLedger::add(device_, MemCat::Workspace, T * HC * N * sizeof(float));
         if (cudaMalloc((void**) &rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
         vram_ += basalt::kernels::kVerifyMaxT * HC * N * sizeof(float);
+        MemLedger::add(device_, MemCat::Workspace, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float));
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);
         for (float*& r : pend_R_) {
             if (cudaMalloc((void**) &r, (size_t) kPendRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
             vram_ += (uint64_t) kPendRows * HC * N * sizeof(float);
+            MemLedger::add(device_, MemCat::Workspace, (size_t) kPendRows * HC * N * sizeof(float));
         }
     }
     if (in_place) {
